@@ -2,6 +2,7 @@
 //! Wireguard Rust experimental kernel module.
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
+use kernel::uapi::ETH_DATA_LEN;
 use kernel::{bindings, types::Opaque};
 
 module! {
@@ -11,6 +12,29 @@ module! {
     description: "Rust wireguard_rs",
     license: "GPL",
 }
+
+/// Size of UDP header (it is fixed)
+const SIZE_UDP_HDR: u32 = 8;
+/// The size of IPv6 is 40 (header)
+const SIZE_IPV6_HDR: u32 = 40;
+/// The size of IPv4 is 20 (header)
+const SIZE_IP_HDR: u32 = 20;
+/// length of message_data in messages.h
+const SIZE_MESSAGE_DATA: u32 = 16;
+/// size of empty encrypted content
+const NOISE_ENCRYPTED_LEN0: u32 = 16;
+/// message data minimum size
+const MESSAGE_MINIMUM_LENGTH: u32 = SIZE_MESSAGE_DATA + NOISE_ENCRYPTED_LEN0;
+/// how many bytes the tunnel adds to each packet
+const OVERHEAD: u32 = MESSAGE_MINIMUM_LENGTH
+    + SIZE_UDP_HDR
+    + if SIZE_IPV6_HDR > SIZE_IP_HDR {
+        SIZE_IPV6_HDR
+    } else {
+        SIZE_IP_HDR
+    };
+/// WireGuard completes the content to a multiple of this value before encrypting it
+const MESSAGE_PADDING_MULTIPLE: u32 = 16;
 
 struct WireguardRs {}
 
@@ -58,7 +82,8 @@ static WG_NETDEV_OPS: bindings::net_device_ops = bindings::net_device_ops {
 /// dev points to a valid, freshly allocated net_device which comes from LINK_OPS
 unsafe extern "C" fn wg_setup(dev: *mut bindings::net_device) {
     pr_info!("wg_setup called\n");
-    // SAFETY: It is OK to write through dev because it points to a valid freshly allocated net_device
+    // SAFETY: It is OK to write through dev because
+    // it points to a valid freshly allocated net_device
     // WG_NETDEV_OPS is a static, so it lives as long as the module is loaded
     // and the device holding the pointer can't outlive the module because of rtnl_link_unregister
     // in Drop that destroys every remaining link of this kind before it returns
@@ -77,6 +102,8 @@ unsafe extern "C" fn wg_setup(dev: *mut bindings::net_device) {
     // The const assertion checks that WgDevice needs no more than that
     // We can use ptr::write because no old value should be dropped. And nothing can race,
     // because the device isn't registered yet.
+    // We initialize mtu and max_mtu, safe because the pointer is valid and the device isn't
+    // registered yet
     unsafe {
         let priv_ptr = wg_priv(dev);
         core::ptr::write(
@@ -85,6 +112,9 @@ unsafe extern "C" fn wg_setup(dev: *mut bindings::net_device) {
                 tx_dropped: AtomicU64::new(0),
             },
         );
+        (*dev).mtu = ETH_DATA_LEN - OVERHEAD;
+        // Rounded down to a multiple of 16 and we subtract the OVERHEAD
+        (*dev).max_mtu = (i32::MAX as u32 & !(MESSAGE_PADDING_MULTIPLE - 1)) - OVERHEAD;
     }
 }
 
