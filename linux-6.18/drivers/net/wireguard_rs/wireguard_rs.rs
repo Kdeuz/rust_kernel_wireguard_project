@@ -83,13 +83,19 @@ static WG_NETDEV_OPS: bindings::net_device_ops = bindings::net_device_ops {
 unsafe extern "C" fn wg_setup(dev: *mut bindings::net_device) {
     pr_info!("wg_setup called\n");
     // SAFETY: It is OK to write through dev because
-    // it points to a valid freshly allocated net_device
+    // it points to a valid freshly allocated net_device and the device isn't registered yet so no
+    // other code can reach it.
     // WG_NETDEV_OPS is a static, so it lives as long as the module is loaded
     // and the device holding the pointer can't outlive the module because of rtnl_link_unregister
     // in Drop that destroys every remaining link of this kind before it returns
     unsafe {
         (*dev).netdev_ops = core::ptr::addr_of!(WG_NETDEV_OPS);
         (*dev).needs_free_netdev = true;
+        (*dev).hard_header_len = 0;
+        (*dev).addr_len = 0;
+        (*dev).type_ = bindings::ARPHRD_NONE as u16;
+        (*dev).flags =
+            bindings::net_device_flags_IFF_POINTOPOINT | bindings::net_device_flags_IFF_NOARP;
     }
 
     // SAFETY:

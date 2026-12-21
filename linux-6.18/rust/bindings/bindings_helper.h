@@ -86,6 +86,7 @@
 #include <trace/events/rust_sample.h>
 #include <linux/netdevice.h>
 #include <net/rtnetlink.h>
+#include <linux/if_arp.h>
 
 
 #if defined(CONFIG_DRM_PANIC_SCREEN_QR_CODE)
