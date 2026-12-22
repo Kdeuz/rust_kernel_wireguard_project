@@ -2,7 +2,6 @@
 //! Wireguard Rust experimental kernel module.
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
-use kernel::sync::atomic::Relaxed;
 use kernel::uapi::ETH_DATA_LEN;
 use kernel::{bindings, types::Opaque};
 
