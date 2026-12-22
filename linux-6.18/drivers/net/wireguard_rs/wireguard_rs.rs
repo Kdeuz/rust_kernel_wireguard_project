@@ -2,6 +2,7 @@
 //! Wireguard Rust experimental kernel module.
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
+use kernel::sync::atomic::Relaxed;
 use kernel::uapi::ETH_DATA_LEN;
 use kernel::{bindings, types::Opaque};
 
@@ -71,9 +72,11 @@ impl Drop for WireguardRs {
 
 static WG_NETDEV_OPS: bindings::net_device_ops = bindings::net_device_ops {
     ndo_start_xmit: Some(wg_xmit),
+    ndo_get_stats64: Some(wg_get_stats64),
 
     // SAFETY: We initialize a net_device_ops zeroed out,
     // Every remaining field is an Option of function pointers that will be None (NULL for C)
+    // Only ndo_start_xmit and ndo_get_stats64 are initialized
     ..unsafe { core::mem::zeroed() }
 };
 
@@ -132,8 +135,6 @@ unsafe extern "C" fn wg_xmit(
     skb: *mut bindings::sk_buff,
     dev: *mut bindings::net_device,
 ) -> bindings::netdev_tx_t {
-    pr_info!("wg_xmit called\n");
-
     // SAFETY: dev has been created through LINK_OPS because wg_xmit is only accessible through
     // WG_NETDEV_OPS, and only wg_setup (called by LINK_OPS), installs this table on dev.
     // And dev is valid, guaranteed by # Safety of wg_xmit.
@@ -153,13 +154,34 @@ unsafe extern "C" fn wg_xmit(
         );
     }
 
-    let tx_dropped_value = wg_dev.tx_dropped.fetch_add(1, Ordering::Relaxed);
-    pr_info!(
-        "The number of dropped packets is: {}\n",
-        tx_dropped_value + 1
-    );
+    wg_dev.tx_dropped.fetch_add(1, Ordering::Relaxed);
 
     bindings::netdev_tx_NETDEV_TX_OK
+}
+
+/// # Safety
+///
+/// dev points to a valid allocated net_device created through LINK_OPS
+/// storage points to a valid, initialized, writable rtnl_link_stats64
+unsafe extern "C" fn wg_get_stats64(
+    dev: *mut bindings::net_device,
+    storage: *mut bindings::rtnl_link_stats64,
+) {
+    // SAFETY: dev has been created through LINK_OPS because wg_get_stats64 is only accessible
+    // through WG_NETDEV_OPS, and only wg_setup (called by LINK_OPS), installs this table on dev.
+    // And dev is valid, guaranteed by # Safety of wg_get_stats64.
+    // We can use "&*" because:
+    // - wg_setup wrote the WgDevice before it was registered, and wg_get_stats64 can only be called
+    // after the interface was registered.
+    // - The shared access is valid because all the concurrent accesses are through AtomicU64
+    // - The kernel doesn't free the net_device while wg_get_stats64 is executing.
+    let wg_dev = unsafe { &*wg_priv(dev) };
+
+    // SAFETY: storage is a valid and writable pointer, guaranteed by # Safety of wg_get_stats64.
+    // No other code reaches this buffer during the call, so there is no race.
+    unsafe {
+        (*storage).tx_dropped = wg_dev.tx_dropped.load(Ordering::Relaxed);
+    }
 }
 
 /// Per-device state of a wireguard_rs interface, it lives in the net_device private area
