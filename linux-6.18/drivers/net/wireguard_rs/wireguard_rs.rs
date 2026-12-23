@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Wireguard Rust experimental kernel module.
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::{AtomicU64, Ordering};
+use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::uapi::ETH_DATA_LEN;
 use kernel::{bindings, types::Opaque};
@@ -46,7 +48,7 @@ impl kernel::Module for WireguardRs {
         // Opaque wraps an UnsafeCell so it makes writing through a pointer we got
         // from a non-mut static legal.
         // The table isn't registered twice because the kernel only calls init once.
-        kernel::error::to_result(unsafe { bindings::rtnl_link_register(ptr) })?;
+        to_result(unsafe { bindings::rtnl_link_register(ptr) })?;
 
         Ok(WireguardRs {})
     }
@@ -126,6 +128,53 @@ unsafe extern "C" fn wg_setup(dev: *mut bindings::net_device) {
     }
 }
 
+/// Returns the destination address of data which is the IP packet and starts at the IP header.
+/// Returns None if it is neither IPv4 nor IPv6 or too short to contain the destination address.
+fn parse_destination(data: &[u8]) -> Option<IpAddr> {
+    let first: &u8 = data.first()?;
+    let version = first >> 4;
+    match version {
+        4 => {
+            let bytes = data.get(16..20)?.first_chunk::<4>()?;
+            Some(IpAddr::from(Ipv4Addr::from(*bytes)))
+        }
+        6 => {
+            let bytes = data.get(24..40)?.first_chunk::<16>()?;
+            Some(IpAddr::from(Ipv6Addr::from(*bytes)))
+        }
+        _ => None,
+    }
+}
+
+/// Reads the destination of skb
+/// Returns None when the destination is neither Ipv4Addr nor Ipv6Addr
+/// or if it is too short or if the copy fails.
+///
+/// # Safety
+///
+/// skb is a valid pointer and is not modified nor freed during the call
+unsafe fn read_destination(skb: *const bindings::sk_buff) -> Option<IpAddr> {
+    let mut tab = [0u8; SIZE_IPV6_HDR as usize];
+
+    // SAFETY: skb is a valid pointer, guaranteed by # Safety
+    let skb_len = unsafe { (*skb).len as usize };
+    let size = skb_len.min(tab.len());
+
+    // SAFETY: skb is valid and is not modified nor freed during the call, guaranteed by # Safety of
+    // this function.
+    // size cannot be higher than tab length thanks to the min function.
+    // There is no other access to tab because it was declared here.
+    // skb_copy_bits reads the packet without modifying it.
+    let ret = unsafe {
+        bindings::skb_copy_bits(skb, 0, tab.as_mut_ptr().cast(), size as kernel::ffi::c_int)
+    };
+
+    to_result(ret).ok()?;
+
+    let destination = tab.get(..size)?;
+    parse_destination(destination)
+}
+
 /// # Safety
 ///
 /// dev points to a valid allocated net_device created through LINK_OPS
@@ -143,6 +192,16 @@ unsafe extern "C" fn wg_xmit(
     // - The shared access is valid because all the concurrent accesses are through AtomicU64
     // - The Kernel doesn't free net_device while wg_xmit is executing
     let wg_dev = unsafe { &*wg_priv(dev) };
+
+    // SAFETY: skb valid, guaranteed by # Safety of this function.
+    // skb not modified nor removed during the call, it is owned by
+    // this function and freed after.
+    let destination = unsafe { read_destination(skb) };
+
+    match destination {
+        Some(d) => pr_debug!("destination: {}\n", d),
+        None => pr_debug!("destination: unknown\n"),
+    }
 
     // SAFETY: "skb" is valid and owned by this function per the "# Safety" contract,
     // and "dev_kfree_skb_any_reason" is safe to call from any execution context.
